@@ -79,12 +79,13 @@ module.exports = function (RED) {
         function finishClose(msg, err, done) {
             if (err) {
                 const errors = err.errors || [err];
-                if (!errors.every(e => e.backend === 'win32-sync' && e.code === 'ERR_BRIDGE_STILL_PRESENT')) {
-                    return done(err);
-                }
                 msg.serialCloseErrors = errors.map(e => ({port:e.port, bridgePid:e.bridgePid, code:e.code, message:e.message}));
+                if (!errors.every(e => e.backend === 'win32-sync' && e.code === 'ERR_BRIDGE_STILL_PRESENT')) return done(err);
+                // Preserve the existing per-position recovery flow; the error details
+                // travel with the message so failed ports can be excluded downstream.
                 node.error(err, RED.util.cloneMessage(msg));
             }
+            else delete msg.serialCloseErrors;
             node.send(msg);
             done();
         }
@@ -93,8 +94,10 @@ module.exports = function (RED) {
             if (msg.serialConfig) {
                 serialPool.close(msg.serialConfig.serialport, (err) => {
                     if (err) {
-                        msg.status = "Close Error"
+                        msg.status = "Close Error";
+                        if (err.backend === 'win32-sync') msg.serialCloseErrors = [{port:err.port, bridgePid:err.bridgePid, code:err.code, message:err.message}];
                     } else {
+                        delete msg.serialCloseErrors;
                         msg.status = "Closed Ok"
                     }
                     node.send(msg);
@@ -102,6 +105,8 @@ module.exports = function (RED) {
                 }, node, msg.forceClose !== true);
             }
             else if (msg.serialConfigs) {
+                if (!Array.isArray(msg.serialConfigs)) return done(new Error('serialConfigs must be an array'));
+                if (msg.serialConfigs.length === 0) return finishClose(msg, null, done);
                 let allLen = msg.serialConfigs.length;
                 let total = msg.serialConfigs.length;
                 const closeErrors = [];
@@ -406,294 +411,208 @@ module.exports = function (RED) {
     function SerialBatchRequest(n) {
         RED.nodes.createNode(this, n);
         var node = this;
-        node.totallenth = 0;
-        node.totalMsg = {};
-        node.successMsg = {};
-        node.errorMsg = {};
-        node._msg = null
+        const pendingRequests = new Set();
+        let closing = false;
 
-        function initMsg(msg) {
-            node._msg = msg;
-            node.totallenth = msg.serialConfigs.length;
-            node.totalMsg = {};
-            node.successMsg = {};
-            node.errorMsg = {};
-        }
-        function zsend(msg, err, alldone, port, done) {
-
-            let payload = msg || err;
-            node._msg.payload = payload;
-            node.totalMsg[port] = payload
-
-            if (msg) {
-                node.successMsg[port] = msg
-                node.send([node._msg, null, null]);
-            }
-            if (err) {
-                if (err.payload) {
-                    err.sendPayload = err.payload;
-                    err.payload = ''
-                }
-                node.errorMsg[port] = err
-                node.send([null, node._msg, null]);
-            }
-            sendAll(done);
-        }
         function onMsg(msg, send, done) {
-            const configs = msg.serialConfigs || [];
-            const pending = configs.map(config => serialPool.curConnections()[config.serialport]?.closePending);
-            if (pending.some(Boolean)) {
-                if (!configs.every(config => config.backend === 'win32-sync')) {
-                    Promise.all(pending).then(() => onMsg(msg, send, done), done);
+            if (!Array.isArray(msg.serialConfigs)) {
+                done(new Error("需要配置批量配置：msg.serialConfigs"));
+                return;
+            }
+
+            const totalMsg = new Map();
+            const successMsg = new Map();
+            const errorMsg = new Map();
+            const portNames = new Set(msg.serialConfigs.map(config => config?.serialport));
+            const usedKeys = new Set();
+            let remaining = msg.serialConfigs.length;
+
+            function sendAll() {
+                node.send([null, null, {...msg, payload: {
+                    totalMsg: Object.fromEntries(totalMsg),
+                    successMsg: Object.fromEntries(successMsg),
+                    errorMsg: Object.fromEntries(errorMsg)
+                }}]);
+                done();
+            }
+
+            if (!remaining) {
+                sendAll();
+                return;
+            }
+
+            for (const [index, config] of msg.serialConfigs.entries()) {
+                const port = config?.serialport;
+                const validPort = typeof port === 'string' && port.trim() !== '';
+                let key = port;
+                if (!validPort || usedKeys.has(port)) {
+                    key = `#${index}`;
+                    while (portNames.has(key)) key = '#' + key;
+                }
+                usedKeys.add(key);
+
+                const request = {...config, _msgid: msg._msgid + '_' + index};
+                sendRequest(msg, request, validPort, (result, failed) => {
+                    if (failed && result.payload) {
+                        result.sendPayload = result.payload;
+                        result.payload = '';
+                    }
+                    totalMsg.set(key, result);
+                    (failed ? errorMsg : successMsg).set(key, result);
+                    const output = {...msg, payload: result};
+                    node.send(failed ? [null, output, null] : [output, null, null]);
+                    if (--remaining === 0) sendAll();
+                });
+            }
+        }
+
+        function sendRequest(msg, request, validPort, complete) {
+            const port = request.serialport;
+            const sender = {};
+            let connection;
+            let openTimer;
+            let lastInitError;
+            let settled = false;
+
+            function cleanup() {
+                settled = true;
+                pendingRequests.delete(cleanup);
+                clearTimeout(openTimer);
+                if (!connection) return;
+                connection.off('ready', enqueue);
+                connection.off('initerror', onInitError);
+                connection.off('closing', onClose);
+                connection.off('data', onData);
+                connection.off('timeout', onTimeout);
+            }
+
+            function finish(result, failed = false) {
+                if (settled || closing) return;
+                cleanup();
+                complete(result, failed);
+            }
+
+            function fail(status, text, error) {
+                const result = {...request, port, status, text};
+                if (error) {
+                    result.serialError = {
+                        message: error.message || String(error),
+                        code: error.code,
+                        phase: error.phase,
+                        win32Code: error.win32Code,
+                        bridgePid: error.bridgePid,
+                        openAttemptId: error.openAttemptId
+                    };
+                    if (error.bridgePid !== undefined) result.bridgePid = error.bridgePid;
+                }
+                finish(result, true);
+            }
+
+            function onClose() {
+                fail('ERR_CLOSE', '串口已关闭，当前请求未完成');
+            }
+
+            function onInitError(failedPort, attempt, err) {
+                lastInitError = err;
+            }
+
+            function onData(result, owner) {
+                if (owner === sender) finish({...result, status: 'OK'});
+            }
+
+            function onTimeout(result, owner) {
+                if (owner !== sender) return;
+                node.status({fill: 'red', shape: 'ring', text: 'timeout:::' + port});
+                finish({...result, port, status: 'ERR_TIMEOUT', text: '等待串口响应超时'}, true);
+            }
+
+            function enqueue() {
+                if (settled || closing) return;
+                clearTimeout(openTimer);
+                connection.off('ready', enqueue);
+                connection.off('initerror', onInitError);
+                try {
+                    connection.enqueue(request, sender, err => {
+                        if (!err || settled || closing) return;
+                        fail('ERR_WRITE', err.message || String(err), err);
+                        connection.cancelRequest(sender);
+                    });
+                } catch (err) {
+                    fail('ERR_IN_QUEUE', err.message, err);
+                }
+            }
+
+            function prepare() {
+                if (settled || closing) return;
+                try {
+                    connection = serialPool.get(request);
+                } catch (err) {
+                    fail('ERR_INIT', err.message, err);
                     return;
                 }
-                Promise.allSettled(pending).then(results => {
-                    const failed = new Map();
-                    for (const [index, result] of results.entries()) {
-                        if (result.status !== 'rejected') continue;
-                        const err = result.reason;
-                        if (configs[index].backend !== 'win32-sync' || err.code !== 'ERR_BRIDGE_STILL_PRESENT') {
-                            return done(err);
-                        }
-                        failed.set(configs[index].serialport, err);
-                    }
-                    runBatch(msg, done, failed);
-                }).catch(done);
-                return;
-            }
-            runBatch(msg, done);
-        }
-        function runBatch(msg, done, failed) {
-            initMsg(msg);
-            if (!msg.serialConfigs) {
-                node.error("需要配置批量配置：msg.serialConfigs");
-                // zsend(msg, null, null)
-                done();
-                return;
-            }
+                connection.on('closing', onClose);
+                connection.on('data', onData);
+                connection.on('timeout', onTimeout);
 
-            for (var i = 0; i < msg.serialConfigs.length; i++) {
-                var serialConfig = msg.serialConfigs[i];
-                serialConfig._msgid = msg._msgid + "_" + i;
-                const port = serialConfig.serialport;
-                if (failed && failed.has(port)) {
-                    const err = failed.get(port);
-                    zsend(null, {...serialConfig, port, status:'ERR_CLOSE', text:err.message, bridgePid:err.bridgePid}, null, port, done);
-                } else {
-                    getSerialServer(msg, serialConfig, done);
-                }
-            }
-        }
-
-        function sendAll(done) {
-
-            try {
-                let len = Object.keys(node.totalMsg).length;
-                if (len == node.totallenth) {
-                    let payload = {
-                        totalMsg: node.totalMsg,
-                        successMsg: node.successMsg,
-                        errorMsg: node.errorMsg,
-                    }
-                    node.send([null, null, Object.assign({}, node._msg, {
-                        payload: payload
-                    })]);
-                    done()
-                }
-            } catch (error) {
-                node.error(error);
-                done()
-            }
-
-        }
-        function getSerialServer(msg, serialConfig, done) {
-            let curPort = serialPool.get(serialConfig);
-            if (curPort.keepOpen && msg.baudrate !== undefined) {
-                serialConfig = {...serialConfig, baudrate:msg.baudrate};
-            }
-            watchInitError(node, curPort, msg, serialConfig);
-
-            if (msg.hasOwnProperty("baudrate") && (!curPort.keepOpen || !msg.hasOwnProperty("payload") && !msg.serialConfigs)) {
-                var baud = parseInt(msg.baudrate);
-                if (isNaN(baud)) {
-                    // node.error(RED._("serial.errors.badbaudrate"), msg);
-                    zsend(null, {
-                        ...serialConfig,
-                        text: RED._("serial.errors.badbaudrate")
-                    }, null, curPort.serial.path, done)
-                } else {
-                    curPort.update({ baudRate: baud }, function (err, res) {
-                        if (err) {
-                            // node.error(err);
-                            zsend(null, {
-                                ...serialConfig,
-                                status: "ERR_UPDATE",
-                                error: err,
-                                text: "更新波特率失败"
-                            }, null, curPort.serial.path, done)
-                        }
-                    });
-                }
-            }
-            if (!serialConfig.hasOwnProperty("payload")) {
-                zsend(null, {
-                    ...serialConfig,
-                    text: "No payload"
-                }, null, curPort.serial.path, done)
-                return;
-            } // do nothing unless we have a payload
-            if (msg.hasOwnProperty("count") && (typeof msg.count === "number") && (serialConfig.out === "count")) {
-                serialConfig.newline = msg.count;
-            }
-            if (msg.hasOwnProperty("flush") && msg.flush === true) { curPort.serial.flush(); }
-
-            if (curPort.keepOpen) node._syncBatchDone = done;
-            setCallback(msg, serialConfig, done);
-            // // msg.payload = serialConfig.payload;
-            // setTimeout(function () {
-            //     try {
-            //         // node.warn(`当前：${curPort.serial.path}打开状态，${curPort.isopen}`);
-            //         if (curPort.isopen) {
-            //             curPort.enqueue(serialConfig, node, function (err, res) {
-            //                 // node.warn("加入队列::" + curPort.serial.path);
-            //                 // node.warn(curPort.queue);
-            //                 // node.warn(res);
-            //                 if (err) {
-            //                     node.error(err)
-            //                 }
-            //             }, function (queue) {
-            //                 // node.warn("队列开始发送::");
-            //                 // node.warn(queue);
-            //             });
-            //         } else {
-            //             curPort._retryNum = 0
-            //             zsend(null, {
-            //                 ...serialConfig,
-            //                 status: "ERR_IN_QUEUE",
-            //                 text: '串口未打开，加入消息队列失败',
-            //                 port: curPort.serial.path
-            //             }, null, curPort.serial.path, done);
-            //         }
-            //     } catch (error) {
-            //         node.error(error);
-            //     }
-
-            // }, 100);
-            // 等待端口就绪后再入队，避免固定 100ms 竞态导致失败
-            var openTimeout = msg.openTimeout || 5000; // 可通过 msg.openTimeout 覆盖，默认 5s
-            var enqueued = false;
-
-            function doEnqueue() {
-                if (enqueued) return;
-                enqueued = true;
                 try {
-                    curPort.enqueue(serialConfig, node, function (err, res) {
-                        if (err) { node.error(err); }
-                    }, function (queue) {
-                        // 队列开始发送（可选日志）
-                    });
-                } catch (error) {
-                    node.error(error);
+                    if (msg.baudrate !== undefined) {
+                        const baud = parseInt(msg.baudrate);
+                        if (isNaN(baud)) {
+                            fail('ERR_UPDATE', RED._('serial.errors.badbaudrate'));
+                            return;
+                        }
+                        if (connection.keepOpen) request.baudrate = msg.baudrate;
+                        else connection.update({baudRate: baud}, err => {
+                            if (!err || settled) return;
+                            fail('ERR_UPDATE', '更新波特率失败', err);
+                            connection.cancelRequest(sender);
+                        });
+                    }
+                    if (settled) return;
+                    if (typeof msg.count === 'number' && request.out === 'count') {
+                        request.newline = msg.count;
+                    }
+                    if (msg.flush === true) connection.serial.flush();
+
+                    if (connection.isopen) {
+                        enqueue();
+                        return;
+                    }
+
+                    connection.on('initerror', onInitError);
+                    connection.once('ready', enqueue);
+                    openTimer = setTimeout(() => {
+                        const detail = lastInitError ? '，原因：' + lastInitError.message : '';
+                        fail('ERR_IN_QUEUE', '等待串口就绪超时' + detail, lastInitError);
+                    }, msg.openTimeout || 5000);
+                } catch (err) {
+                    fail('ERR_INIT', err.message, err);
                 }
             }
 
-            if (curPort.isopen) {
-                doEnqueue();
+            if (!validPort) {
+                fail('ERR_INIT', '缺少有效的 serialport（串口号）');
+                return;
+            }
+            if (!Object.prototype.hasOwnProperty.call(request, 'payload')) {
+                fail('ERR_IN_QUEUE', 'No payload');
+                return;
+            }
+
+            pendingRequests.add(cleanup);
+            const closePending = serialPool.curConnections()[port]?.closePending;
+            if (closePending) {
+                closePending.then(prepare, err => fail('ERR_CLOSE', err.message, err));
             } else {
-                curPort.once('ready', function () {
-                    doEnqueue();
-                });
-                setTimeout(function () {
-                    if (!enqueued) {
-                        zsend(null, {
-                            ...serialConfig,
-                            status: "ERR_IN_QUEUE",
-                            text: '串口未在超时时间内就绪，加入消息队列失败',
-                            port: (curPort.serial && curPort.serial.path) || serialConfig.serialport
-                        }, null, (curPort.serial && curPort.serial.path) || serialConfig.serialport, done);
-                    }
-                }, openTimeout);
+                prepare();
             }
-
         }
 
-        function isCurNode(msgout, curMsg, _ndoe, sender) {
-            // if (sender == node) { return true; }
-            if (msgout.request_msgid && msgout.request_msgid.startsWith(curMsg._msgid)) {
-                return true
-            }
-            return false
-        }
-
-        function setCallback(msg, serialConfig, done) {
-            let curPort = serialPool.get(serialConfig);
-            // 确保当前节点只绑定一次事件
-            // if (curPort._isBindEventInit) {
-            //     return;
-            // }
-            // node.warn("setCallback called for " + curPort.serial.path);
-            // curPort._isBindEventInit = true;
-
-            if (node[`_dataHandler_${curPort.serial.path}`]) {
-                return;
-            }
-            const dataHandler = function (msgout, sender) {
-                if (sender !== node) { return; }
-                try {
-                    msgout.status = "OK";
-                    zsend(msgout, null, null, curPort.serial.path, curPort.keepOpen ? node._syncBatchDone : done);
-                } catch (error) {
-                    node.error(error)
-                }
-
-            }
-
-            const timeoutHandler = function (msgout, sender) {
-                if (sender !== node) { return; }
-                msgout.status = "ERR_TIMEOUT";
-                msgout.port = curPort.serial.path;
-                node.status({ fill: "red", shape: "ring", text: "timeout:::" + curPort.serial.path });
-                zsend(null, msgout, null, curPort.serial.path, curPort.keepOpen ? node._syncBatchDone : done);
-            }
-
-            node[`_dataHandler_${curPort.serial.path}`] = dataHandler
-            node[`_timeoutHandler_${curPort.serial.path}`] = timeoutHandler
-            curPort.on('data', dataHandler);
-            curPort.on('timeout', timeoutHandler);
-
-            node.on('close', function () {
-                node[`_dataHandler_${curPort.serial.path}`] = null
-                node[`_timeoutHandler_${curPort.serial.path}`] = null
-                curPort.off('data', dataHandler);
-                curPort.off('timeout', timeoutHandler);
-            })
-        }
-
-        function afterClosed(port){
-            node[`_dataHandler_${port}`] = null
-            node[`_timeoutHandler_${port}`] = null
-        }
-
-        if(!node._afterClosed){
-            node._afterClosed = afterClosed;
-            serialPool.on('afterClosed', node._afterClosed);
-        }
-
-        this.on("input", function (msg, send, done) {
-            onMsg(msg, send, done);
-        })
-        this.on("close", function (done) {
-            node.totalMsg = null;
-            node.successMsg = null;
-            node.errorMsg = null;
-            try {
-                serialPool.off('afterClosed', node._afterClosed);
-                serialPool.closeAll(done, node);
-                node._afterClosed = null;
-            } catch (error) {
-                done();
-            }
-
+        this.on('input', onMsg);
+        this.on('close', function (done) {
+            closing = true;
+            pendingRequests.forEach(cleanup => cleanup());
+            serialPool.closeAll(done, node);
         });
     }
     RED.nodes.registerType("zserial batch", SerialBatchRequest);
@@ -701,7 +620,7 @@ module.exports = function (RED) {
 
 
     var serialPool = (function () {
-        var connections = {};
+        var connections = Object.create(null);
         var _zemitter = new events.EventEmitter();
         _zemitter.setMaxListeners(500); // 设置最大监听器数量为500，防止警告
         return {
@@ -773,6 +692,7 @@ module.exports = function (RED) {
                         isopen: false,
                         _retryNum: 0,
                         tout: null,
+                        responseTimer: null,
                         queue: [],
                         // 防重复推进：同一次 serial 'data' 回调只允许 dequeue 一次。
                         _rxToken: 0,
@@ -807,6 +727,14 @@ module.exports = function (RED) {
                             else this.serial.write(m, cb);
                         },
                         update: function (m, cb) { this.serial.update(m, cb); },
+                        resetIdleReceive: function () {
+                            clearTimeout(this.responseTimer);
+                            this.responseTimer = null;
+                            assembleBuf = Buffer.alloc(0);
+                            recoveringFrame = false;
+                            this._framePending = null;
+                            i = 0;
+                        },
                         enqueue: function (msg, sender, cb, encb) {
                             var payload = this.encodePayload(msg.payload);
                             var qobj = {
@@ -833,14 +761,14 @@ module.exports = function (RED) {
                             qobj._done = false;
                             qobj._txId = (++obj._txSeq);
                             var msg = qobj.msg;
-                            var timeout = msg.timeout || responsetimeout;
+                            var timeout = msg.timeout || msg.responsetimeout || responsetimeout;
                             var maxPartialWait = msg.maxPartialWait || serialConfig.maxPartialWait || (timeout * 2);
                             const sentAt = Date.now();
                             var scheduleTimeout = function (delay) {
-                                obj.tout = setTimeout(onResponseTimeout, delay);
+                                obj.responseTimer = setTimeout(onResponseTimeout, delay);
                             };
                             var onResponseTimeout = function () {
-                                obj.tout = null;
+                                obj.responseTimer = null;
 
                                 // 只处理仍然挂在队首的同一个请求；正常回包已推进队列时，该 timeout 失效。
                                 if (!obj.queue || !obj.queue.length) { return; }
@@ -909,7 +837,25 @@ module.exports = function (RED) {
                                 obj._emitter.emit('timeout', msgout, qobj.sender);
                             };
                             scheduleTimeout(timeout);
-                            this.write(qobj.payload, qobj.cb, qobj.msg);
+                            try {
+                                this.write(qobj.payload, qobj.cb, qobj.msg);
+                            } catch (err) {
+                                if (!qobj.cb) throw err;
+                                qobj.cb(err);
+                            }
+                        },
+                        cancelRequest: function (sender) {
+                            const index = this.queue.findIndex(request => request.sender === sender);
+                            if (index < 0) return;
+                            if (index > 0) {
+                                this.queue.splice(index, 1);
+                                return;
+                            }
+                            assembleBuf = Buffer.alloc(0);
+                            recoveringFrame = false;
+                            this._framePending = null;
+                            i = 0;
+                            this.dequeue(true);
                         },
                         dequeue: function (ignoreRxTokenGuard) {
                             // if we are trying to dequeue stuff from an
@@ -935,9 +881,9 @@ module.exports = function (RED) {
                                 request_msgid: msg._msgid,
                             });
                             delete msg.payload;
-                            if (obj.tout) {
-                                clearTimeout(obj.tout);
-                                obj.tout = null;
+                            if (obj.responseTimer) {
+                                clearTimeout(obj.responseTimer);
+                                obj.responseTimer = null;
                             }
                             this.queue.shift();
                             this.writehead();
@@ -950,12 +896,19 @@ module.exports = function (RED) {
                     obj.syncBackend = serialConfig.backend === "win32-sync";
                     obj.keepOpen = obj.syncBackend && (serialConfig.syncKeepOpen ?? settings.zserialSyncKeepOpen) === true;
                     var setupSerial = function () {
-                        if (obj.syncBackend && obj._closing) return;
+                        if (obj._closing) return;
                         // Keep ownership of the failed adapter until its child really exits.
                         if (obj.syncBackend && obj.serial && obj.serial.bridgePresent) {
                             if (!obj.retryAfterExit) {
                                 obj.retryAfterExit = true;
+                                obj.exitWaitTimer = setTimeout(() => {
+                                    const err = Object.assign(new Error('Waiting for previous bridge exit: ' + port), {
+                                        backend:'win32-sync', port, code:'ERR_BRIDGE_STILL_PRESENT'
+                                    });
+                                    obj._emitter.emit('initerror', id, obj._retryNum, err);
+                                }, 10000);
                                 obj.serial.once('bridgeReleased', () => {
+                                    clearTimeout(obj.exitWaitTimer);
                                     obj.retryAfterExit = false;
                                     if (!obj._closing) setupSerial();
                                 });
@@ -982,7 +935,7 @@ module.exports = function (RED) {
                                 ? { diagnosticDir: require('path').join(settings.userDir || process.cwd(), 'zserial-diagnostics') } : {}),
                             autoOpen: true
                         }, function (err, results) {
-                            if (obj.syncBackend && obj._closing) return;
+                            if (obj._closing) return;
                             if (err) {
                                 RED.log.error("[zserial initerror] " + inspect({
                                     port: port,
@@ -1017,7 +970,7 @@ module.exports = function (RED) {
                             _zemitter.emit('connNumChange', Object.keys(connections).length)
                         });
                         obj.serial.on('error', function (err) {
-                            if (obj.syncBackend && obj._closing) return;
+                            if (obj._closing) return;
                             obj.isopen = false;
                             serialPool.zlog("Err2:[serialconfig:" + id + "] " + RED._("serial.errors.error", { port: port, error: err.toString() }), {});
                             obj._emitter.emit('closed', id);
@@ -1379,12 +1332,12 @@ module.exports = function (RED) {
                                         (spliton === "interbyte" && z === d.length - 1)) {
                                         // if we had a response timeout set, clear it:
                                         // we'll emit at least 1 character at some point anyway
-                                        if (obj.tout) {
-                                            clearTimeout(obj.tout);
-                                            obj.tout = null;
+                                        if (obj.responseTimer) {
+                                            clearTimeout(obj.responseTimer);
+                                            obj.responseTimer = null;
                                         }
-                                        obj.tout = setTimeout(function () {
-                                            obj.tout = null;
+                                        obj.responseTimer = setTimeout(function () {
+                                            obj.responseTimer = null;
                                             emitData(buf.slice(0, i));
                                             i = 0;
                                         }, newline);
@@ -1420,16 +1373,49 @@ module.exports = function (RED) {
                 if (connections[port]) {
                     const connection = connections[port];
                     if (flowClose && connection.keepOpen && connection.serial.isOpen && !connection.closePending) {
+                        // Retaining a handle is not permission to discard an active transaction.
+                        // Refuse the reset until the previous work has completed/canceled.
+                        if (connection.serial.isHealthy === false || connection.queue.length || connection.serial.pendingOperations > 0) {
+                            const unhealthy = connection.serial.isHealthy === false;
+                            const err = Object.assign(new Error(unhealthy ? 'Sync port requires recovery: ' + port : 'Sync port still has pending requests: ' + port), {
+                                backend:'win32-sync', port, code:unhealthy ? 'ERR_SYNC_UNHEALTHY' : 'ERR_SYNC_BUSY'
+                            });
+                            connection.serial.trace('retain-rejected', {code:err.code});
+                            done(err);
+                            return;
+                        }
+                        connection.resetIdleReceive();
                         connection.serial.trace('retain');
                         done();
                         return;
                     }
                     if (connection.syncBackend) {
+                        const closeTrace = (event, details = {}) => {
+                            if (typeof connection.serial.trace === 'function') connection.serial.trace(event, {
+                                nodeId: node && node.id, nodeName: node && node.name,
+                                flowClose: !!flowClose, alreadyClosing: !!connection.closePending, ...details
+                            });
+                        };
+                        closeTrace('pool-close-request');
+                        // A completed failed close is retriable for exit verification;
+                        // in-flight closes still share one promise.
+                        if (connection.closeFailed) {
+                            connection.closeFailed = false;
+                            connection.closePending = null;
+                        }
                         if (!connection.closePending) {
                             connection._closing = true;
                             clearTimeout(connection.tout);
+                            clearTimeout(connection.exitWaitTimer);
+                            clearTimeout(connection.responseTimer);
+                            connection.responseTimer = null;
+                            connection.queue.length = 0;
                             const adapter = connection.serial;
                             const release = () => {
+                                if (connection.releaseListener) {
+                                    adapter.removeListener('bridgeReleased', connection.releaseListener);
+                                    connection.releaseListener = null;
+                                }
                                 if (connections[port] !== connection) return;
                                 delete connections[port];
                                 _zemitter.emit('connNumChange', Object.keys(connections).length);
@@ -1440,28 +1426,38 @@ module.exports = function (RED) {
                                     if (err && adapter.bridgePresent) {
                                         // Keep the rejected promise visible to subsequent close/open
                                         // requests. A late native exit releases this exact connection.
-                                        adapter.once('bridgeReleased', release);
+                                        if (!connection.releaseListener) {
+                                            connection.releaseListener = release;
+                                            adapter.once('bridgeReleased', release);
+                                        }
                                     } else {
                                         release();
                                     }
+                                    connection.closeFailed = !!err;
                                     if (err) reject(err); else resolve();
                                 });
                             }));
+                            connection._emitter.emit('closing', port);
                         }
-                        connection.closePending.then(() => done(), done);
+                        connection.closePending.then(() => { closeTrace('pool-close-result', {ok:true}); done(); }, err => {
+                            closeTrace('pool-close-result', {ok:false, message:err.message}); done(err);
+                        });
                         return;
                     }
-                    if (connections[port].tout != null) {
-                        clearTimeout(connections[port].tout);
-                    }
-                    connections[port]._closing = true;
-                    connections[port]._retryNum = 0;
-                    connections[port]._isBindOnOutEventInit = false;
-                    connections[port]._isBindOnInEventInit = false;
-                    connections[port]._isBindEventInit = false;
+                    clearTimeout(connection.tout);
+                    connection._closing = true;
+                    clearTimeout(connection.responseTimer);
+                    connection.responseTimer = null;
+                    connection.queue.length = 0;
+                    delete connections[port];
+                    connection._emitter.emit('closing', port);
+                    connection._retryNum = 0;
+                    connection._isBindOnOutEventInit = false;
+                    connection._isBindOnInEventInit = false;
+                    connection._isBindEventInit = false;
                     serialPool.zlog(node, "开始执行关闭");
                     try {
-                        connections[port].close(function () {
+                        connection.close(function () {
                             serialPool.zlog(node, "关闭成功");
                             _zemitter.emit('afterClosed', port);
                             RED.log.info(RED._("serial.errors.closed", { port: port }), {});
@@ -1471,7 +1467,6 @@ module.exports = function (RED) {
                     catch (err) {
                         done(err);
                     }
-                    delete connections[port];
                     // RED.log.error("close:::::::::::::::::connNumChange");
                     _zemitter.emit('connNumChange', Object.keys(connections).length)
                 }

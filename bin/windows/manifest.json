@@ -5,11 +5,11 @@
   "binaries": {
     "x86": {
       "file": "bin/windows/x86/zserial-sync.exe",
-      "sha256": "e5a11c3709461f197b348931536209657c2047fa1cf92ccf8b5db41cba5f53b8"
+      "sha256": "91c717c8204277a46dad2b5ab52fb1550991b4436e7ba82418345a564705b4db"
     },
     "x64": {
       "file": "bin/windows/x64/zserial-sync.exe",
-      "sha256": "09bdba20558de20809cfd59b67484e580b6c53b27bf02a7a1b6cac8601d9c5bb"
+      "sha256": "f253ea4a9c5786cb6f009e4ade613d3309b1977f230177e5bc2d913221a87597"
     }
   }
 }

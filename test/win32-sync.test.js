@@ -8,7 +8,7 @@ const { EventEmitter } = require('events');
 const { PassThrough, Writable } = require('stream');
 const source = fs.readFileSync(path.join(__dirname, '../lib/win32-sync-port.js'), 'utf8');
 const tick = () => new Promise(resolve => setImmediate(resolve));
-function fixture({platform = 'win32', arch = 'x64', onCommand, spawnError, accessError, handshake = true, stuck = false} = {}) {
+function fixture({platform = 'win32', arch = 'x64', onCommand, spawnError, accessError, handshake = true, stuck = false, appendFile = fs.appendFile} = {}) {
     const child = new EventEmitter(), commands = [], timers = new Set();
     child.stdout = new PassThrough(); child.stderr = new PassThrough();
     child.send = message => child.stdout.write(JSON.stringify({v: 1, ...message}) + '\n');
@@ -27,11 +27,11 @@ function fixture({platform = 'win32', arch = 'x64', onCommand, spawnError, acces
     const realRequire = require;
     const sandbox = {
         module: exports, Buffer, __dirname: path.join(__dirname, '../lib'),
-        process: {platform, arch, pid: 123, nextTick: process.nextTick},
+        process: {platform, arch, pid: 123, nextTick: process.nextTick, emitWarning: process.emitWarning},
         setTimeout: (fn, ms) => { const t = setTimeout(() => {timers.delete(t); fn();}, ms); timers.add(t); return t; },
         clearTimeout: t => {timers.delete(t); clearTimeout(t);},
         require: name => {
-            if(name === 'fs') return {mkdirSync:fs.mkdirSync, appendFileSync:fs.appendFileSync, constants: fs.constants, accessSync: () => {if(accessError)throw accessError;}};
+            if(name === 'fs') return {mkdir:fs.mkdir, appendFile, constants: fs.constants, accessSync: () => {if(accessError)throw accessError;}};
             if(name === 'child_process') return {spawn: (file, args, opts) => {
                 exe = file; spawnOptions = opts;
                 process.nextTick(() => {
@@ -84,10 +84,14 @@ test('early RX, partial write, update, set and flush callbacks',async()=>{
     const p=await opened(f);let rx;p.on('data',b=>rx=b);
     await new Promise(resolve=>p.write(Buffer.from([1,2]),e=>{assert.equal(e.phase,'write');assert.equal(e.writtenBytes,1);resolve();}));
     assert.deepEqual(rx,Buffer.from([255,0]));
-    for(const [op,arg] of [['update',{baudRate:1200}],['set',{rts:false,dtr:true}],['flush',null]])await new Promise((resolve,reject)=>{const cb=e=>e?reject(e):resolve();arg?p[op](arg,cb):p[op](cb);});
-    assert.equal(f.commands.find(c=>c.op==='update').baud,1200);
-    assert.equal(f.commands.find(c=>c.op==='set').rts,false);
+    assert.equal(p.isHealthy,false);
     await closed(p);
+    const hf = fixture();
+    const healthy = await opened(hf);
+    for(const [op,arg] of [['update',{baudRate:1200}],['set',{rts:false,dtr:true}],['flush',null]])await new Promise((resolve,reject)=>{const cb=e=>e?reject(e):resolve();arg?healthy[op](arg,cb):healthy[op](cb);});
+    assert.equal(hf.commands.find(c=>c.op==='update').baud,1200);
+    assert.equal(hf.commands.find(c=>c.op==='set').rts,false);
+    await closed(healthy);
 });
 test('unexpected exit fails pending write once and emits one close',async()=>{
     const f=fixture({onCommand:cmd=>cmd.op==='write'?false:undefined});const p=await opened(f);let errors=0,closes=0,calls=0;
@@ -147,7 +151,13 @@ test('diagnostics correlate native stages, baud-specific commands and confirmed 
         await new Promise((resolve,reject) => port.write(Buffer.from([0x68]),err => err ? reject(err) : resolve(),2400));
         f.child.stderr.write('event=close-received stage=ReadFile\n');
         await closed(port);
-        const log = fs.readFileSync(path.join(dir,fs.readdirSync(dir)[0]),'utf8').trim().split('\n').map(JSON.parse);
+        let log = [];
+        for (let retry=0; retry<100; retry++) {
+            const files = fs.readdirSync(dir);
+            if (files.length) log = fs.readFileSync(path.join(dir,files[0]),'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
+            if (log.some(e => e.event === 'exit')) break;
+            await new Promise(resolve => setTimeout(resolve,10));
+        }
         const tx = log.find(e => e.event==='request' && e.op==='write');
         assert.equal(tx.baud,2400);
         assert.equal(f.commands.find(c => c.op==='write').baud,2400);
@@ -177,5 +187,94 @@ test('close rejects further writes and waits for actual process exit after ackno
     assert.equal(f.commands.filter(cmd => cmd.op==='write').length,0);
     f.child.emit('close',0,null);
     assert.equal(completed,1);
+    assert.equal(f.timers.size,0);
+});
+
+test('close bypasses a full operation queue and owns its timeout', async()=>{
+    const f=fixture({onCommand:(cmd)=>cmd.op==='write'?false:undefined});
+    const p=await opened(f);let canceled=0;
+    for(let i=0;i<256;i++)p.write(Buffer.from([i]),e=>{assert(e);canceled++;});
+    assert.equal(p._pending.size,256);
+    const done=closed(p);
+    assert.equal(f.timers.size,1); // one close deadline; no competing request timer
+    await done;
+    assert.equal(canceled,256);assert.equal(f.commands.at(-1).op,'close');assert.equal(f.timers.size,0);
+});
+test('OS exit notification alone does not release the port before streams close', async()=>{
+    const f=fixture({onCommand:(cmd,c)=>{if(cmd.op==='close'){c.send({type:'reply',id:cmd.id,ok:true});return false;}}});
+    const p=await opened(f);let completed=0;
+    p.close(e=>{assert.ifError(e);completed++;});await tick();
+    f.child.emit('exit',0,null);assert.equal(completed,0);assert.equal(p.bridgePresent,true);
+    f.child.emit('close',0,null);assert.equal(completed,1);assert.equal(p.bridgePresent,false);
+    f.child.emit('close',0,null);assert.equal(completed,1);assert.equal(f.timers.size,0);
+});
+
+test('native device failure prevents further I/O but permits explicit close', async()=>{
+    const f=fixture({onCommand(cmd,c){if(cmd.op==='write'){c.send({type:'reply',id:cmd.id,ok:false,phase:'WriteFile',win32Code:1450});return false;}}});
+    const p=await opened(f);
+    const write=()=>new Promise(resolve=>p.write(Buffer.from([1]),resolve));
+    assert.equal((await write()).win32Code,1450);
+    assert.equal(p.isHealthy,false);
+    assert.equal((await write()).win32Code,1450);
+    assert.equal(f.commands.filter(c=>c.op==='write').length,1);
+    await closed(p);assert.equal(f.timers.size,0);
+});
+
+test('busy diagnostic file retries asynchronously without delaying port close', async()=>{
+    let attempts=0, text='';
+    const f=fixture({appendFile(file,data,encoding,cb){
+        attempts++;
+        setImmediate(()=>{if(attempts===1)cb(Object.assign(new Error('busy'),{code:'EBUSY'}));else {text+=data;cb(null);}});
+    }});
+    const dir=fs.mkdtempSync(path.join(require('os').tmpdir(),'zserial-log-'));
+    try {
+        const p=new f.Port({path:'COM8',baudRate:2400,autoOpen:false,diagnosticDir:dir});
+        await new Promise((resolve,reject)=>p.open(e=>e?reject(e):resolve()));
+        await closed(p);
+        assert.equal(text,''); // retry has not run; close is already complete
+        for(let i=0;i<100&&!text.includes('"event":"exit"');i++)await new Promise(resolve=>setTimeout(resolve,10));
+        assert.ok(attempts>=2);
+        const records=text.trim().split('\n').map(JSON.parse);
+        assert.equal(records[0].event,'spawn');
+        assert.equal(records.at(-1).event,'exit');
+    } finally {fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('confirmed exit with stuck pipes releases after bounded drain, once only', async()=>{
+    const f=fixture({stuck:true,onCommand(cmd,c){if(cmd.op==='close'){c.send({type:'reply',id:cmd.id,ok:true});return false;}}});
+    const p=await opened(f);let released=0,completed=0;
+    p.on('bridgeReleased',()=>released++);
+    const finished=new Promise(resolve=>p.close(e=>{assert.ifError(e);completed++;resolve();}));
+    await tick();f.child.emit('exit',0,null);
+    assert.equal(p.bridgePresent,true);
+    await finished;
+    assert.equal(p.bridgePresent,false);
+    for(const stream of [f.child.stdin,f.child.stdout,f.child.stderr])assert.equal(stream.destroyed,true);
+    f.child.emit('close',0,null);
+    assert.equal(released,1);assert.equal(completed,1);assert.equal(f.timers.size,0);
+});
+
+test('repeated close checks original process exit evidence instead of cached error',async()=>{
+    const f=fixture({stuck:true,onCommand:cmd=>cmd.op==='close'?false:undefined});
+    const p=await opened(f);
+    p._state='failed';p.isOpen=false;
+    p._releaseError=Object.assign(new Error('old failure'),{code:'ERR_BRIDGE_STILL_PRESENT'});
+    const err=await new Promise(resolve=>p.close(resolve));
+    assert.equal(err.code,'ERR_BRIDGE_STILL_PRESENT');assert.equal(p.bridgePresent,true);
+    f.child.exitCode=0;f.child.signalCode=null;
+    await closed(p);
+    assert.equal(p.bridgePresent,false);assert.equal(f.timers.size,0);
+});
+
+test('close ACK switches to an exit deadline and accepts ACK draining after exit',async()=>{
+    let closeId;
+    const f=fixture({stuck:true,onCommand:cmd=>{if(cmd.op==='close'){closeId=cmd.id;return false;}}});
+    const p=await opened(f);
+    const finish=closed(p);await tick();
+    f.child.emit('exit',0,null);
+    f.child.send({type:'reply',id:closeId,ok:true});
+    assert.equal(p._closeAcknowledged,true);
+    assert.equal(f.timers.size,1); // only bounded stdio drain remains
+    f.child.emit('close',0,null);await finish;
     assert.equal(f.timers.size,0);
 });

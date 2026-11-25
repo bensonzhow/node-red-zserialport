@@ -1,0 +1,236 @@
+
+> node-zserial@1.0.53 test
+> node --test test/*.test.js
+
+TAP version 13
+# Subtest: existing configs retain original constructor and options; sync is lazy opt-in
+ok 1 - existing configs retain original constructor and options; sync is lazy opt-in
+  ---
+  duration_ms: 2.55725
+  type: 'test'
+  ...
+# Subtest: port pool preserves first configuration until close
+ok 2 - port pool preserves first configuration until close
+  ---
+  duration_ms: 0.484291
+  type: 'test'
+  ...
+# Subtest: sync close retains the port until exit and coalesces concurrent closes
+ok 3 - sync close retains the port until exit and coalesces concurrent closes
+  ---
+  duration_ms: 0.643125
+  type: 'test'
+  ...
+# Subtest: repeated closeAll reports both live bridges until their individual exits
+ok 4 - repeated closeAll reports both live bridges until their individual exits
+  ---
+  duration_ms: 1.194833
+  type: 'test'
+  ...
+# Subtest: one unconfirmed sync exit reaches Catch and healthy positions finish the batch
+ok 5 - one unconfirmed sync exit reaches Catch and healthy positions finish the batch
+  ---
+  duration_ms: 1.510333
+  type: 'test'
+  ...
+# Subtest: persistent sync port survives a flow close, retains requested write baud and closes on shutdown
+ok 6 - persistent sync port survives a flow close, retains requested write baud and closes on shutdown
+  ---
+  duration_ms: 0.59775
+  type: 'test'
+  ...
+# Subtest: 645 address read echo leaves the request queued until timeout
+ok 7 - 645 address read echo leaves the request queued until timeout
+  ---
+  duration_ms: 22.766458
+  type: 'test'
+  ...
+# Subtest: 645 energy reply still completes the request when joined to or split after its echo
+ok 8 - 645 energy reply still completes the request when joined to or split after its echo
+  ---
+  duration_ms: 27.072792
+  type: 'test'
+  ...
+# Subtest: 645 keeps a checksum-valid false terminator inside the data field
+ok 9 - 645 keeps a checksum-valid false terminator inside the data field
+  ---
+  duration_ms: 0.72825
+  type: 'test'
+  ...
+# Subtest: 645 rejected length and checksum resynchronize without consuming the next reply
+ok 10 - 645 rejected length and checksum resynchronize without consuming the next reply
+  ---
+  duration_ms: 1.104125
+  type: 'test'
+  ...
+# Subtest: unrelated 645 frames do not complete a request or consume the next queued request
+ok 11 - unrelated 645 frames do not complete a request or consume the next queued request
+  ---
+  duration_ms: 0.565791
+  type: 'test'
+  ...
+# Subtest: a recognized partial 645 reply can complete after the initial response deadline
+ok 12 - a recognized partial 645 reply can complete after the initial response deadline
+  ---
+  duration_ms: 37.149208
+  type: 'test'
+  ...
+# Subtest: 698 uses HCS to keep 2017 and draft frames intact, including frames over 2048 bytes
+ok 13 - 698 uses HCS to keep 2017 and draft frames intact, including frames over 2048 bytes
+  ---
+  duration_ms: 15.342459
+  type: 'test'
+  ...
+# Subtest: GNW BLE uses its length even when the data contains 7E A5
+ok 14 - GNW BLE uses its length even when the data contains 7E A5
+  ---
+  duration_ms: 5.007083
+  type: 'test'
+  ...
+# Subtest: batch returns no response after a serial error through both failure and summary outputs
+ok 15 - batch returns no response after a serial error through both failure and summary outputs
+  ---
+  duration_ms: 22.31075
+  type: 'test'
+  ...
+# Subtest: overlapping batches keep their own completion and missing ports do not block healthy ports
+ok 16 - overlapping batches keep their own completion and missing ports do not block healthy ports
+  ---
+  duration_ms: 22.096083
+  type: 'test'
+  ...
+# Subtest: a late port open does not re-enqueue the request that failed waiting for ready
+ok 17 - a late port open does not re-enqueue the request that failed waiting for ready
+  ---
+  duration_ms: 11.800542
+  type: 'test'
+  ...
+# Subtest: a write failure completes immediately and releases the next queued batch
+ok 18 - a write failure completes immediately and releases the next queued batch
+  ---
+  duration_ms: 0.742292
+  type: 'test'
+  ...
+# Subtest: an explicit close completes pending batches and clears the response timer
+ok 19 - an explicit close completes pending batches and clears the response timer
+  ---
+  duration_ms: 0.527125
+  type: 'test'
+  ...
+# Subtest: native C policy: receive
+ok 20 - native C policy: receive
+  ---
+  duration_ms: 743.972042
+  type: 'test'
+  ...
+# Subtest: native C policy: shutdown
+ok 21 - native C policy: shutdown
+  ---
+  duration_ms: 509.049167
+  type: 'test'
+  ...
+# Subtest: open config, safe spawn, pre-open write and arbitrary binary RX
+ok 22 - open config, safe spawn, pre-open write and arbitrary binary RX
+  ---
+  duration_ms: 5.107709
+  type: 'test'
+  ...
+# Subtest: 32-bit Node chooses x86
+ok 23 - 32-bit Node chooses x86
+  ---
+  duration_ms: 1.52725
+  type: 'test'
+  ...
+# Subtest: non-Windows and missing binary fail through open callback only
+ok 24 - non-Windows and missing binary fail through open callback only
+  ---
+  duration_ms: 2.890541
+  type: 'test'
+  ...
+# Subtest: native open failure is not duplicated as close/error
+ok 25 - native open failure is not duplicated as close/error
+  ---
+  duration_ms: 1.249125
+  type: 'test'
+  ...
+# Subtest: early RX, partial write, update, set and flush callbacks
+ok 26 - early RX, partial write, update, set and flush callbacks
+  ---
+  duration_ms: 1.435375
+  type: 'test'
+  ...
+# Subtest: unexpected exit fails pending write once and emits one close
+ok 27 - unexpected exit fails pending write once and emits one close
+  ---
+  duration_ms: 0.962333
+  type: 'test'
+  ...
+# Subtest: protocol errors kill only this bridge
+ok 28 - protocol errors kill only this bridge
+  ---
+  duration_ms: 0.80825
+  type: 'test'
+  ...
+# Subtest: close during startup cancels callback and pending writes
+ok 29 - close during startup cancels callback and pending writes
+  ---
+  duration_ms: 1.377166
+  type: 'test'
+  ...
+# Subtest: oversized writes rejected without transmitting
+ok 30 - oversized writes rejected without transmitting
+  ---
+  duration_ms: 0.9995
+  type: 'test'
+  ...
+# Subtest: startup timeout kills hung child and leaves no callbacks/timers
+ok 31 - startup timeout kills hung child and leaves no callbacks/timers
+  ---
+  duration_ms: 5007.519
+  type: 'test'
+  ...
+# Subtest: native close failure reaches close callback once
+ok 32 - native close failure reaches close callback once
+  ---
+  duration_ms: 4.035917
+  type: 'test'
+  ...
+# Subtest: unconfirmed exit blocks a second bridge for the same COM
+ok 33 - unconfirmed exit blocks a second bridge for the same COM
+  ---
+  duration_ms: 1.742709
+  type: 'test'
+  ...
+# Subtest: diagnostics correlate native stages, baud-specific commands and confirmed exit
+ok 34 - diagnostics correlate native stages, baud-specific commands and confirmed exit
+  ---
+  duration_ms: 10.480125
+  type: 'test'
+  ...
+# Subtest: close rejects further writes and waits for actual process exit after acknowledgement
+ok 35 - close rejects further writes and waits for actual process exit after acknowledgement
+  ---
+  duration_ms: 2.060625
+  type: 'test'
+  ...
+# Subtest: close bypasses a full operation queue and owns its timeout
+ok 36 - close bypasses a full operation queue and owns its timeout
+  ---
+  duration_ms: 4.882958
+  type: 'test'
+  ...
+# Subtest: OS exit notification alone does not release the port before streams close
+ok 37 - OS exit notification alone does not release the port before streams close
+  ---
+  duration_ms: 1.601417
+  type: 'test'
+  ...
+1..37
+# tests 37
+# suites 0
+# pass 37
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 10114.279334

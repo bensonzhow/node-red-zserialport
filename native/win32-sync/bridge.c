@@ -4,7 +4,7 @@
 #include <windows.h>
 #include "runtime.h"
 
-#define BUILD "1.0.51-sync6"
+#define BUILD "1.0.53-sync8"
 #define LINE_MAXIMUM (2*1024*1024)
 #define QUEUE_MAXIMUM 256
 #define BYTE_MAXIMUM (6*1024*1024)
@@ -13,22 +13,30 @@ static HANDLE serial = INVALID_HANDLE_VALUE, parent;
 static CRITICAL_SECTION queueLock;
 static char *queue[QUEUE_MAXIMUM];
 static unsigned head, count, queuedBytes;
-static HANDLE ioThread;
-static volatile LONG closingRequested, reading;
+static HANDLE ioThread, readerThread, watchThread, logThread, stopWatch, stopLog, cancelThread;
+static unsigned closeId;
+static DWORD finalCode;
+static volatile LONG closingRequested;
 static volatile LONG alive = 1, pulse;
 static BOOL tracing;
 static PVOID volatile stage = (PVOID)"startup";
 static DWORD activeBaud;
+static volatile LONG stageTick;
+#include "diagnostics.h"
 static void mark(const char *name) {
-    if (tracing) InterlockedExchangePointer(&stage,(PVOID)name);
+    InterlockedExchange(&stageTick,(LONG)GetTickCount());
+    InterlockedExchangePointer(&stage,(PVOID)name);
+    if(tracing && strcmp(name,"idle") && strcmp(name,"ReadFile") && strcmp(name,"after-ReadFile") && strcmp(name,"ClearCommError") && strcmp(name,"after-ClearCommError"))
+        fprintf(stderr,"tick=%lu event=stage stage=%s\n",(unsigned long)GetTickCount(),name);
 }
 static void snapshot(const char *event) {
     if (tracing) fprintf(stderr,"tick=%lu event=%s stage=%s\n",(unsigned long)GetTickCount(),
         event,(const char *)InterlockedCompareExchangePointer(&stage,NULL,NULL));
 }
+#include "receive.h"
+
 static BOOL closeSerial(void) {
     mark("CloseHandle");
-    snapshot("enter-close");
     BOOL ok = CloseHandle(serial);
     DWORD code = ok ? 0 : GetLastError();
     mark("after-CloseHandle");
@@ -74,13 +82,13 @@ static Field *field(Message *m,const char *key){for(int i=0;i<m->n;i++)if(!strcm
 static const char *str(Message *m,const char *key){Field *f=field(m,key);return f&&f->quoted?f->value:NULL;}
 static double number(Message *m,const char *key){Field *f=field(m,key);char *end; if(!f||f->quoted)return -1;double n=strtod(f->value,&end);return *end?-1:n;}
 static int boolValue(Message *m,const char *key){Field *f=field(m,key);return f&&!f->quoted&&!strcmp(f->value,"true");}
-static void output(const char *s){ if(fputs(s,stdout)<0 || fflush(stdout))ExitProcess(3); }
+static void output(const char *s){ mark("stdout-write");if(fputs(s,stdout)<0 || fflush(stdout)){finalCode=ERROR_BROKEN_PIPE;InterlockedExchange(&alive,0);}mark("after-stdout-write"); }
 static void reply(unsigned id,int ok,const char *phase,DWORD code,unsigned written){
     char line[400];
     snprintf(line,sizeof(line),"{\"v\":1,\"type\":\"reply\",\"id\":%u,\"ok\":%s,\"phase\":\"%s\",\"win32Code\":%lu,\"written\":%u,\"message\":\"%s Win32=%lu\"}\n",id,ok?"true":"false",phase,(unsigned long)code,written,phase,(unsigned long)code);
     output(line);
 }
-static void fatal(const char *phase,DWORD code){char line[300];snprintf(line,sizeof(line),"{\"v\":1,\"type\":\"fatal\",\"phase\":\"%s\",\"win32Code\":%lu,\"message\":\"%s Win32=%lu\"}\n",phase,(unsigned long)code,phase,(unsigned long)code);output(line);ExitProcess(1);}
+static void fatal(const char *phase,DWORD code){char line[300];snprintf(line,sizeof(line),"{\"v\":1,\"type\":\"fatal\",\"phase\":\"%s\",\"win32Code\":%lu,\"message\":\"%s Win32=%lu\"}\n",phase,(unsigned long)code,phase,(unsigned long)code);finalCode=code?code:ERROR_INVALID_DATA;InterlockedExchange(&alive,0);output(line);}
 static void rx(const unsigned char *data,DWORD n){
     char out[6000];size_t j=0; j+=(size_t)sprintf(out,"{\"v\":1,\"type\":\"data\",\"data\":\"");
     for(DWORD i=0;i<n;i+=3){unsigned v=(unsigned)data[i]<<16;if(i+1<n)v|=(unsigned)data[i+1]<<8;if(i+2<n)v|=data[i+2];out[j++]=b64[v>>18];out[j++]=b64[(v>>12)&63];out[j++]=i+1<n?b64[(v>>6)&63]:'=';out[j++]=i+2<n?b64[v&63]:'=';}
@@ -98,30 +106,33 @@ static unsigned char *decode(const char *s,DWORD *length){
     if(n>DATA_MAXIMUM){free(out);return NULL;}*length=n;return out;
 }
 static DWORD WINAPI reader(LPVOID ignored){
-    (void)ignored;char *line=malloc(LINE_MAXIMUM+1);if(!line)ExitProcess(4);size_t n=0;
+    (void)ignored;char *line=malloc(LINE_MAXIMUM+1);if(!line){finalCode=ERROR_NOT_ENOUGH_MEMORY;InterlockedExchange(&alive,0);return 0;}size_t n=0;
     int c;while((c=getchar())!=EOF){if(c=='\n'){
         line[n]=0;
         /* Inspect the small close command without modifying the queued JSON. */
         if(n<128){
             char copy[128];Message m;memcpy(copy,line,n+1);
-            if(parse(copy,&m) && str(&m,"op") && !strcmp(str(&m,"op"),"close")) {
-                snapshot("close-received");
+            if(parse(copy,&m) && str(&m,"op") && !strcmp(str(&m,"op"),"close") &&
+                number(&m,"v")==1 && number(&m,"id")>=1 && number(&m,"id")<=4294967295.0 &&
+                number(&m,"id")== (unsigned)number(&m,"id")) {
+                closeId=(unsigned)number(&m,"id");
                 InterlockedExchange(&closingRequested,1);
+                InterlockedExchange(&alive,0);
+                snapshot("close-received");
+                free(line);snapshot("reader-exit-close");return 0;
             }
         }
         EnterCriticalSection(&queueLock);
-        if(count>=QUEUE_MAXIMUM || queuedBytes+n>BYTE_MAXIMUM){LeaveCriticalSection(&queueLock);ExitProcess(5);}
-        char *copy=malloc(n+1);if(!copy){LeaveCriticalSection(&queueLock);ExitProcess(4);}memcpy(copy,line,n+1);
+        if(count>=QUEUE_MAXIMUM || queuedBytes+n>BYTE_MAXIMUM){LeaveCriticalSection(&queueLock);free(line);finalCode=ERROR_NOT_ENOUGH_MEMORY;InterlockedExchange(&alive,0);return 0;}
+        char *copy=malloc(n+1);if(!copy){LeaveCriticalSection(&queueLock);free(line);finalCode=ERROR_NOT_ENOUGH_MEMORY;InterlockedExchange(&alive,0);return 0;}memcpy(copy,line,n+1);
         queue[(head+count)%QUEUE_MAXIMUM]=copy;count++;queuedBytes+=(unsigned)n;LeaveCriticalSection(&queueLock);n=0;
-    }else{if(n>=LINE_MAXIMUM)ExitProcess(5);line[n++]=(char)c;}}
-    free(line);InterlockedExchange(&alive,0);return 0;
+    }else{if(n>=LINE_MAXIMUM){free(line);finalCode=ERROR_INVALID_DATA;InterlockedExchange(&alive,0);return 0;}line[n++]=(char)c;}}
+    free(line);InterlockedExchange(&alive,0);snapshot("reader-exit-eof");return 0;
 }
 /* Cancellation is best effort. Keep it off the deadline thread so a
    slow driver cancellation cannot prevent observing the shutdown deadline. */
 static DWORD WINAPI cancelWorker(LPVOID ignored) {
     (void)ignored;
-    snapshot("cancel-worker-start");
-    snapshot("cancel-enter");
     BOOL ok = CancelSynchronousIo(ioThread);
     DWORD error = ok ? 0 : GetLastError();
     if(tracing) fprintf(stderr,"cancel-return win32=%lu\n",(unsigned long)error);
@@ -132,22 +143,22 @@ static DWORD WINAPI watchdog(LPVOID ignored) {
     BOOL stopping = FALSE, cancelStarted = FALSE;
     DWORD started = 0;
     for (;;) {
-        Sleep(100);
+        if(WaitForSingleObject(stopWatch,100)==WAIT_OBJECT_0)return 0;
         if (WaitForSingleObject(parent,0)==WAIT_OBJECT_0)
             InterlockedExchange(&alive,0);
         DWORD now = GetTickCount();
         DWORD idle = now - (DWORD)InterlockedCompareExchange(&pulse,0,0);
         if (idle > 10000) InterlockedExchange(&alive,0);
-        if (tracing && !stopping && idle >= 1000 && idle % 1000 < 110) snapshot("io-pending");
         if (!stopping && (closingRequested || !alive)) {
             stopping = TRUE;
             started = now;
         }
-        /* Allow the configured 200ms read and 3000ms write deadlines to finish. */
+        /* No pipe writes on this thread: a full diagnostic pipe must not disable
+           the shutdown deadline. Allow the 3000ms write deadline to finish. */
         if (stopping && !cancelStarted && now-started >= 3500) {
             cancelStarted = TRUE;
-            HANDLE worker = CreateThread(NULL,0,cancelWorker,NULL,0,NULL);
-            if (worker) CloseHandle(worker);
+            snapshot("cancel-request");
+            cancelThread = CreateThread(NULL,0,cancelWorker,NULL,0,NULL);
         }
         if (stopping && now-started >= 4500) {
             snapshot("terminate-request");
@@ -175,10 +186,15 @@ static DWORD configure(Message *m,const char **phase){
     *phase="SetCommState";mark(*phase);
     if(!SetCommState(serial,&d)){code=GetLastError();goto bad;}
     if(GetCommState(serial,&d))fprintf(stderr,"DCB readback baud=%lu parity=%u DTR=%u RTS=%u\n",(unsigned long)d.BaudRate,d.Parity,d.fDtrControl,d.fRtsControl);
-    COMMTIMEOUTS t;memset(&t,0,sizeof(t));t.ReadIntervalTimeout=20;t.ReadTotalTimeoutConstant=200;t.WriteTotalTimeoutConstant=3000;
+    COMMTIMEOUTS t;memset(&t,0,sizeof(t));t.ReadIntervalTimeout=MAXDWORD;t.WriteTotalTimeoutConstant=3000;
     *phase="SetCommTimeouts";mark(*phase);
     if(!SetCommTimeouts(serial,&t)){code=GetLastError();goto bad;}
-    if(GetCommTimeouts(serial,&t))fprintf(stderr,"Timeout readback interval=%lu read=%lu write=%lu\n",(unsigned long)t.ReadIntervalTimeout,(unsigned long)t.ReadTotalTimeoutConstant,(unsigned long)t.WriteTotalTimeoutConstant);
+    *phase="GetCommTimeouts";mark(*phase);
+    if(!GetCommTimeouts(serial,&t)){code=GetLastError();goto bad;}
+    if(t.ReadIntervalTimeout!=MAXDWORD || t.ReadTotalTimeoutMultiplier || t.ReadTotalTimeoutConstant){
+        *phase="ReadTimeoutVerification";code=ERROR_INVALID_DATA;goto bad;
+    }
+    fprintf(stderr,"Timeout readback interval=%lu read=%lu write=%lu mode=buffered-poll\n",(unsigned long)t.ReadIntervalTimeout,(unsigned long)t.ReadTotalTimeoutConstant,(unsigned long)t.WriteTotalTimeoutConstant);
     activeBaud=(DWORD)baud;
     return 0;
 bad: closeSerial();serial=INVALID_HANDLE_VALUE;return code;
@@ -197,9 +213,9 @@ static DWORD setBaud(double baud,const char **phase) {
     return activeBaud==(DWORD)baud ? 0 : ERROR_INVALID_DATA;
 }
 static void command(char *line){
-    Message m;if(!parse(line,&m))fatal("protocol",ERROR_INVALID_DATA);
-    double idValue=number(&m,"id");if(number(&m,"v")!=1||idValue<1||idValue>4294967295.0||idValue!=(unsigned)idValue)fatal("protocol",ERROR_INVALID_DATA);
-    unsigned id=(unsigned)idValue;const char *op=str(&m,"op");if(!op)fatal("protocol",ERROR_INVALID_DATA);
+    Message m;if(!parse(line,&m)){fatal("protocol",ERROR_INVALID_DATA);return;}
+    double idValue=number(&m,"id");if(number(&m,"v")!=1||idValue<1||idValue>4294967295.0||idValue!=(unsigned)idValue){fatal("protocol",ERROR_INVALID_DATA);return;}
+    unsigned id=(unsigned)idValue;const char *op=str(&m,"op");if(!op){fatal("protocol",ERROR_INVALID_DATA);return;}
     const char *phase=op;
     mark(op);
     DWORD code=0,written=0;
@@ -208,8 +224,7 @@ static void command(char *line){
         return;
     }
     if(!strcmp(op,"close")){
-        if(serial!=INVALID_HANDLE_VALUE){if(!closeSerial())code=GetLastError();serial=INVALID_HANDLE_VALUE;}
-        reply(id,!code,"close",code,0);ExitProcess(code?1:0);
+        closeId=id;InterlockedExchange(&alive,0);return;
     } else if(!strcmp(op,"open")) {
         code=serial==INVALID_HANDLE_VALUE?configure(&m,&phase):ERROR_ALREADY_EXISTS;
     } else if(serial==INVALID_HANDLE_VALUE)code=ERROR_INVALID_HANDLE;
@@ -221,6 +236,7 @@ static void command(char *line){
         phase="WriteFile";mark(phase);
         DWORD length;unsigned char *data=decode(str(&m,"data"),&length);if(!data)code=ERROR_INVALID_DATA;
         else {DWORD start=GetTickCount();while(written<length){DWORD n=0;
+            if(closingRequested || !alive){code=ERROR_OPERATION_ABORTED;break;}
             if(!WriteFile(serial,data+written,length-written,&n,NULL)){code=GetLastError();break;}
             written+=n;if(!n){code=ERROR_WRITE_FAULT;break;}
             if(closingRequested && written<length){code=ERROR_OPERATION_ABORTED;break;}
@@ -239,15 +255,23 @@ static void command(char *line){
         if(!PurgeComm(serial,PURGE_RXCLEAR|PURGE_TXCLEAR|PURGE_RXABORT|PURGE_TXABORT))code=GetLastError();
     } else code=ERROR_INVALID_FUNCTION;
     reply(id,!code,phase,code,written);
-    if(code && !strcmp(op,"open"))ExitProcess(1);
+    if(code && !strcmp(op,"open")){finalCode=code;InterlockedExchange(&alive,0);}
 }
+#include "shutdown.h"
+
 int main(int argc,char **argv){
     if(argc!=2 && argc!=3)return 2;tracing=argc==3 && !strcmp(argv[2],"trace");char *end;unsigned long pid=strtoul(argv[1],&end,10);if(*end||!pid)return 2;
     parent=OpenProcess(SYNCHRONIZE,FALSE,(DWORD)pid);if(!parent)return 2;
     _setmode(_fileno(stdin),_O_BINARY);_setmode(_fileno(stdout),_O_BINARY);setvbuf(stderr,NULL,_IONBF,0);
     if(!DuplicateHandle(GetCurrentProcess(),GetCurrentThread(),GetCurrentProcess(),&ioThread,0,FALSE,DUPLICATE_SAME_ACCESS))return 2;
-    InitializeCriticalSection(&queueLock);InterlockedExchange(&pulse,(LONG)GetTickCount());
-    HANDLE r=CreateThread(NULL,0,reader,NULL,0,NULL),w=CreateThread(NULL,0,watchdog,NULL,0,NULL);if(!r||!w)return 2;CloseHandle(r);CloseHandle(w);
+    InitializeCriticalSection(&queueLock);InitializeCriticalSection(&logLock);
+    InterlockedExchange(&pulse,(LONG)GetTickCount());
+    stopWatch=CreateEventA(NULL,TRUE,FALSE,NULL);stopLog=CreateEventA(NULL,TRUE,FALSE,NULL);
+    if(!stopWatch||!stopLog)return 2;
+    logThread=CreateThread(NULL,0,diagnosticWriter,NULL,0,NULL);
+    readerThread=CreateThread(NULL,0,reader,NULL,0,NULL);
+    watchThread=CreateThread(NULL,0,watchdog,NULL,0,NULL);
+    if(!readerThread||!watchThread||!logThread)return 2;
     char hello[160];snprintf(hello,sizeof(hello),"{\"v\":1,\"type\":\"hello\",\"build\":\"%s\",\"bits\":%u}\n",BUILD,(unsigned)(sizeof(void*)*8));output(hello);
     while(InterlockedCompareExchange(&alive,1,1)){
         InterlockedExchange(&pulse,(LONG)GetTickCount());
@@ -256,23 +280,16 @@ int main(int argc,char **argv){
             if(!line)break;command(line);mark("idle");free(line);InterlockedExchange(&pulse,(LONG)GetTickCount());
         }
         if(alive && serial!=INVALID_HANDLE_VALUE){unsigned char data[4096];DWORD n=0;
-            InterlockedExchange(&reading,1);
-            if(InterlockedCompareExchange(&closingRequested,0,0)){InterlockedExchange(&reading,0);continue;}
-            mark("ReadFile");
-            BOOL ok=ReadFile(serial,data,sizeof(data),&n,NULL);
-            DWORD readError=ok?0:GetLastError();
-            mark("after-ReadFile");
-            InterlockedExchange(&reading,0);
-            if(!ok){
-                if(readError==ERROR_OPERATION_ABORTED && (closingRequested || !alive))continue;
-                fatal("ReadFile",readError);
+            const char *phase="receive";
+            DWORD code=pollSerial(data,sizeof(data),&n,&phase);
+            if(code){
+                if(code==ERROR_OPERATION_ABORTED && (closingRequested || !alive))continue;
+                fatal(phase,code);
             }
-            if(n)rx(data,n);else Sleep(5);
+            if(n)rx(data,n);else Sleep(10);
         }else Sleep(10);
     }
-    if(serial!=INVALID_HANDLE_VALUE)closeSerial();
-    /* parent and ioThread are borrowed by live monitoring threads until process exit. */
-    return 0;
+    return finishShutdown();
 }
 
 /* spawn passes an executable (possibly quoted), decimal PID and optional trace. */

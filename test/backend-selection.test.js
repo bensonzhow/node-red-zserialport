@@ -134,7 +134,7 @@ test('persistent sync port survives a flow close, retains requested write baud a
     assert.equal(pool.curConnections().COM17.serial, adapter);
     conn.write(Buffer.from([2]), null, {serialbaud:2400});
     await close(false);
-    assert.deepEqual(recorded,[9600,'retain',2400,'close']);
+    assert.deepEqual(recorded,[9600,'retain',2400,'pool-close-request','close','pool-close-result']);
     assert.equal(pool.curConnections().COM17, undefined);
 });
 
@@ -311,4 +311,157 @@ test('GNW BLE uses its length even when the data contains 7E A5', () => {
         assert.deepEqual(replies.map(({ msg }) => msg.payload), [frame, resetReply]);
         assert.equal(replies[0].msg.frame_meta.proto, 'ble-gnw');
     }
+});
+
+function batchFixture() {
+    const f = fixture();
+    const batch = new EventEmitter();
+    const outputs = [];
+    batch.send = messages => outputs.push(messages);
+    batch.status = () => {};
+    f.types['zserial batch'].call(batch, {});
+    function submit(id, configs, options) {
+        return new Promise((resolve, reject) => {
+            batch.emit('input', {_msgid: id, serialConfigs: configs, ...options}, null,
+                err => err ? reject(err) : resolve());
+        });
+    }
+    function open(config) {
+        const connection = f.pool.get(config);
+        connection.serial.emit('open');
+        return connection;
+    }
+    return {...f, outputs, submit, open};
+}
+
+test('batch returns no response after a serial error through both failure and summary outputs', {timeout: 500}, async () => {
+    const {outputs, submit, open} = batchFixture();
+    const config = {serialport: 'COM11', out: 'frame', payload: energyRead, timeout: 20};
+    const connection = open(config);
+    let written;
+    connection.serial.write = bytes => { written = bytes; };
+    try {
+        const finished = submit('serial-error', [config]);
+        assert.deepEqual(written, energyRead);
+        connection.serial.emit('error', new Error('port disconnected while waiting for a response'));
+        await finished;
+        assert.equal(outputs.length, 2);
+        assert.equal(outputs[0][1].payload.status, 'ERR_TIMEOUT');
+        const summary = outputs[1][2].payload;
+        assert.equal(summary.errorMsg.COM11.status, 'ERR_TIMEOUT');
+        assert.equal(summary.totalMsg.COM11, summary.errorMsg.COM11);
+        assert.match(summary.errorMsg.COM11.text, /超时/);
+        assert.equal(Object.keys(summary.successMsg).length, 0);
+        assert.equal(connection.queue.length, 0);
+    } finally {
+        clearTimeout(connection.tout);
+    }
+});
+
+test('overlapping batches keep their own completion and missing ports do not block healthy ports', {timeout: 500}, async () => {
+    const {outputs, submit, open} = batchFixture();
+    const config = {serialport: 'COM11', out: 'frame', payload: energyRead, timeout: 20};
+    const connection = open(config);
+    connection.serial.write = () => {};
+    const first = submit('first', [config, {payload: energyRead}]);
+    const second = submit('second', [config]);
+    connection.serial.emit('data', energyReply);
+    await Promise.all([first, second]);
+
+    const summaries = outputs.flatMap(messages => messages[2] || []);
+    assert.deepEqual(summaries.map(msg => msg._msgid), ['first', 'second']);
+    assert.equal(summaries[0].payload.successMsg.COM11.status, 'OK');
+    assert.equal(summaries[0].payload.errorMsg['#1'].status, 'ERR_INIT');
+    assert.equal(summaries[1].payload.errorMsg.COM11.status, 'ERR_TIMEOUT');
+    assert.equal(Object.keys(summaries[1].payload.totalMsg).length, 1);
+});
+
+test('a late port open does not re-enqueue the request that failed waiting for ready', {timeout: 500}, async () => {
+    const {outputs, submit, pool} = batchFixture();
+    const config = {serialport: 'COM11', payload: energyRead};
+    await submit('open-timeout', [config], {openTimeout: 10});
+    const connection = pool.curConnections().COM11;
+    connection.serial.write = () => assert.fail('late ready must not send the timed-out request');
+    connection.serial.emit('open');
+    assert.equal(outputs.length, 2);
+    assert.equal(outputs[1][2].payload.errorMsg.COM11.status, 'ERR_IN_QUEUE');
+    assert.equal(connection.queue.length, 0);
+});
+
+test('a write failure completes immediately and releases the next queued batch', {timeout: 500}, async () => {
+    const {outputs, submit, open} = batchFixture();
+    const config = {serialport: 'COM11', out: 'frame', payload: energyRead};
+    const connection = open(config);
+    const writes = [];
+    connection.serial.write = (data, cb) => writes.push(cb);
+    const first = submit('write-error', [config]);
+    const second = submit('next-write', [config]);
+    assert.equal(writes.length, 1);
+    writes[0](new Error('write failed'));
+    assert.equal(writes.length, 2);
+    connection.serial.emit('data', energyReply);
+    await Promise.all([first, second]);
+    const summaries = outputs.flatMap(messages => messages[2] || []);
+    assert.equal(summaries[0].payload.errorMsg.COM11.status, 'ERR_WRITE');
+    assert.equal(summaries[0].payload.errorMsg.COM11.serialError.message, 'write failed');
+    assert.equal(summaries[1].payload.successMsg.COM11.status, 'OK');
+});
+
+test('an explicit close completes pending batches and clears the response timer', {timeout: 500}, async () => {
+    const {outputs, submit, open, pool} = batchFixture();
+    const config = {serialport: 'COM11', backend: 'win32-sync', payload: energyRead};
+    const connection = open(config);
+    connection.serial.write = () => {};
+    connection.serial.close = cb => cb();
+    const batch = submit('closed', [config]);
+    await new Promise((resolve, reject) => pool.close('COM11', err => err ? reject(err) : resolve()));
+    await batch;
+    assert.equal(outputs[1][2].payload.errorMsg.COM11.status, 'ERR_CLOSE');
+    assert.equal(connection.queue.length, 0);
+});
+
+test('empty close list completes once and single sync errors preserve the join result', async () => {
+    const {pool,types} = fixture();
+    const node = new EventEmitter(), outputs=[];
+    node.send = msg=>outputs.push(msg);
+    types['zserial closeAll'].call(node,{});
+    let completed=0;
+    node.emit('input',{serialConfigs:[]},null,err=>{assert.ifError(err);completed++;});
+    assert.equal(completed,1);assert.equal(outputs.length,1);
+    const adapter=pool.get({serialport:'COM8',backend:'win32-sync'}).serial;
+    adapter.bridgePresent=true;
+    adapter.close=cb=>cb(Object.assign(new Error('still present'),{backend:'win32-sync',code:'ERR_BRIDGE_STILL_PRESENT',port:'COM8'}));
+    await new Promise(resolve=>node.emit('input',{serialConfig:{serialport:'COM8'},forceClose:true},null,err=>{assert.ifError(err);resolve();}));
+    assert.equal(outputs[1].status,'Close Error');
+    assert.equal(outputs[1].serialCloseErrors[0].port,'COM8');
+});
+
+test('keep-open reset refuses active or unhealthy work and forceClose still closes', async () => {
+    const {pool}=fixture();
+    const conn=pool.get({serialport:'COM8',backend:'win32-sync',syncKeepOpen:true});
+    conn.serial.isOpen=true;conn.serial.trace=()=>{};
+    let closes=0;conn.serial.close=cb=>{closes++;cb();};
+    conn.queue.push({});
+    const close=flow=>new Promise(resolve=>pool.close('COM8',resolve,null,flow));
+    assert.equal((await close(true)).code,'ERR_SYNC_BUSY');
+    assert.equal(conn.queue.length,1);assert.equal(closes,0);
+    conn.queue=[];conn.serial.isHealthy=false;
+    assert.equal((await close(true)).code,'ERR_SYNC_UNHEALTHY');
+    await close(false);assert.equal(closes,1);
+});
+
+test('failed pool close is rechecked without accumulating release listeners',async()=>{
+    const {pool}=fixture();
+    const config={serialport:'COM8',backend:'win32-sync'};
+    const conn=pool.get(config),adapter=conn.serial;
+    let calls=0;adapter.bridgePresent=true;
+    adapter.close=cb=>{calls++;cb(adapter.bridgePresent?new Error('still present'):null);};
+    const close=()=>new Promise(resolve=>pool.close('COM8',resolve));
+    await close();await close();
+    assert.equal(calls,2);assert.equal(adapter.listenerCount('bridgeReleased'),1);
+    assert.equal(pool.curConnections().COM8,conn);
+    adapter.bridgePresent=false;
+    await close();
+    assert.equal(calls,3);assert.equal(pool.curConnections().COM8,undefined);
+    assert.notEqual(pool.get(config),conn);
 });

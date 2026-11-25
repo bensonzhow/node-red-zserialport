@@ -43,7 +43,8 @@ static int getchar(void){static unsigned char buf[4096];static DWORD pos,n;if(po
    wsprintfA handles the small integer-only messages without a C runtime. */
 #define snprintf(dst,size,...) wsprintfA(dst,__VA_ARGS__)
 #define sprintf wsprintfA
-#define fprintf(fd,...) do { char text[512]; wsprintfA(text,__VA_ARGS__); fputs(text,fd); } while(0)
+static void bridgeLog(int fd,const char *text);
+#define fprintf(fd,...) do { char text[512]; wsprintfA(text,__VA_ARGS__); bridgeLog(fd,text); } while(0)
 static unsigned long strtoul(const char *s,char **end,int base){unsigned long n=0;(void)base;while(isdigit(*s)){unsigned digit=(unsigned)(*s-'0');if(n>(0xffffffffUL-digit)/10){*end=(char*)s;return 0;}n=n*10+digit;s++;}*end=(char*)s;return n;}
 /* Protocol numbers are nonnegative integers, except stopBits=1.5. */
 static double strtod(const char *s,char **end){const char *start=s;unsigned long n=strtoul(s,end,10);if(*end==start)return -1;double value=(double)n;if((*end)[0]=='.'&&(*end)[1]=='5'){value+=0.5;*end+=2;}return value;}
