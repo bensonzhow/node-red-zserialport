@@ -278,6 +278,57 @@ function frameCrc(buf) {
     return crc ^ 0xFFFF;
 }
 
+const addressRead698 = Buffer.from('6817004305045515420000113FFE0501014001020000C60716', 'hex');
+
+test('698 infrared echo leaves the request queued until the original timeout', { timeout: 500 }, async () => {
+    const { conn, replies } = frameFixture('win32-sync');
+    const sender = {};
+    const timeout = new Promise(resolve => conn.once('timeout', (msg, owner) => resolve({ msg, owner })));
+    conn.enqueue({ _msgid: 'address698', payload: Buffer.concat([wakeup, addressRead698]), timeout: 20 }, sender);
+    const timer = conn.responseTimer;
+    conn.serial.emit('data', addressRead698);
+    assert.equal(replies.length, 0);
+    assert.equal(conn.queue.length, 1);
+    assert.equal(conn.responseTimer, timer);
+    const { msg, owner } = await timeout;
+    assert.equal(owner, sender);
+    assert.equal(msg.request_msgid, 'address698');
+    assert.equal(msg.status, 'ERR_TIMEOUT');
+    assert.equal(msg.payload.length, 0);
+    assert.equal(conn.queue.length, 0);
+});
+
+test('698 infrared reply completes the request after its echo in joined or split reads', () => {
+    const reply = Buffer.from('682100C30504551542000011505C850100400102000109060000421555040000E96716', 'hex');
+    reply[16] = addressRead698[16]; // Match the service sequence of the infrared request.
+    reply.writeUInt16LE(frameCrc(reply.subarray(1, -3)), reply.length - 3);
+    const request = Buffer.concat([wakeup, addressRead698]);
+    const stream = Buffer.concat([request, reply]);
+
+    for (const backend of ['serialport', 'win32-sync']) {
+        for (let cut = 0; cut < stream.length; cut++) {
+            const { conn, replies } = frameFixture(backend);
+            const sender = {};
+            conn.enqueue({ _msgid: 'address698', payload: request, timeout: 1000 }, sender);
+            try {
+                if (cut) conn.serial.emit('data', stream.subarray(0, cut));
+                assert.equal(replies.length, 0, `early output for ${backend} at byte ${cut}`);
+                conn.serial.emit('data', stream.subarray(cut));
+                assert.equal(replies.length, 1);
+                const [{ msg, sender: owner }] = replies;
+                assert.equal(owner, sender);
+                assert.equal(msg.request_msgid, 'address698');
+                assert.equal(msg.status, 'OK');
+                assert.equal(msg.frame_meta.proto, '698-len');
+                assert.deepEqual(msg.payload, reply);
+                assert.equal(conn.queue.length, 0);
+            } finally {
+                clearTimeout(conn.responseTimer);
+            }
+        }
+    }
+});
+
 test('698 uses HCS to keep 2017 and draft frames intact, including frames over 2048 bytes', () => {
     const legacyHeader = Buffer.from('680000430552666814000000', 'hex');
     const draftHeader = Buffer.from('68000004000100', 'hex');
@@ -464,4 +515,28 @@ test('failed pool close is rechecked without accumulating release listeners',asy
     await close();
     assert.equal(calls,3);assert.equal(pool.curConnections().COM8,undefined);
     assert.notEqual(pool.get(config),conn);
+});
+
+test('echo metadata accompanies the real reply without producing extra output',()=>{
+    const {conn,replies}=frameFixture('serialport');
+    conn.enqueue({_msgid:'echo-log',payload:energyRead,serialEcho:{count:99}},{});
+    const timer=conn.responseTimer;
+    conn.serial.emit('data',Buffer.concat([wakeup,energyRead,energyRead]));
+    assert.equal(replies.length,0);assert.equal(conn.responseTimer,timer);
+    conn.serial.emit('data',energyReply);
+    assert.equal(replies.length,1);
+    assert.equal(replies[0].msg.serialEcho.count,2);
+    assert.equal(replies[0].msg.serialEcho.lastHex,energyRead.toString('hex').toUpperCase());
+    assert.ok(Number.isFinite(Date.parse(replies[0].msg.serialEcho.lastAt)));
+    assert.deepEqual(replies[0].msg.payload,energyReply);
+});
+
+test('echo metadata also accompanies a timeout',async()=>{
+    const {conn}=frameFixture('win32-sync');
+    const result=new Promise(resolve=>conn.once('timeout',resolve));
+    conn.enqueue({_msgid:'echo-timeout',payload:addressRead698,timeout:20},{});
+    conn.serial.emit('data',addressRead698);
+    const msg=await result;
+    assert.equal(msg.status,'ERR_TIMEOUT');assert.equal(msg.serialEcho.count,1);
+    assert.equal(msg.serialEcho.proto,'698-len');assert.equal(msg.payload.length,0);
 });

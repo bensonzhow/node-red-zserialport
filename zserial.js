@@ -881,6 +881,8 @@ module.exports = function (RED) {
                                 request_msgid: msg._msgid,
                             });
                             delete msg.payload;
+                            delete msg.serialEcho;
+                            if (qobj.serialEcho) msg.serialEcho = {...qobj.serialEcho};
                             if (obj.responseTimer) {
                                 clearTimeout(obj.responseTimer);
                                 obj.responseTimer = null;
@@ -1240,7 +1242,20 @@ module.exports = function (RED) {
                                 }
                                 recoveringFrame = false;
                                 assembleBuf = assembleBuf.subarray(frame.length);
-                                if (proto === '645' && !(frame[8] & 0x80) && sent && frame.equals(sent)) continue;
+                                const isEcho = sent && frame.equals(sent) &&
+                                    ((proto === '645' && !(frame[8] & 0x80)) ||
+                                     (proto === '698-len' && !(frame[3] & 0x80)));
+                                if (isEcho) {
+                                    // Bounded per-request metadata, not another response/output.
+                                    // Frame bytes exclude FE wakeup bytes; repeated echoes only update
+                                    // the count and last observation, never the response deadline.
+                                    request.serialEcho = {
+                                        count: (request.serialEcho?.count || 0) + 1,
+                                        lastHex: frame.toString('hex').toUpperCase(),
+                                        lastAt: new Date().toISOString(), proto
+                                    };
+                                    continue;
+                                }
                                 const related = (!expectedProto || proto === expectedProto) &&
                                     (expectedProto !== '645' || is645Reply(frame, sent));
                                 emitOk(frame, { ...meta, proto }, related ? request : null);
